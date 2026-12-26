@@ -1,1 +1,75 @@
+name: Build Minecraft Add-on
 
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "BP/**"
+      - "RP/**"
+      - ".github/workflows/build-mcaddon.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate packs
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          bp_path = Path("BP/manifest.json")
+          rp_path = Path("RP/manifest.json")
+          bp = json.loads(bp_path.read_text())
+          rp = json.loads(rp_path.read_text())
+
+          uuids = [
+              bp["header"]["uuid"],
+              *(module["uuid"] for module in bp["modules"]),
+              rp["header"]["uuid"],
+              *(module["uuid"] for module in rp["modules"]),
+          ]
+          if len(uuids) != len(set(uuids)):
+              raise SystemExit("Pack manifests contain duplicate UUIDs")
+
+          if not any(
+              dependency.get("uuid") == rp["header"]["uuid"]
+              and dependency.get("version") == rp["header"]["version"]
+              for dependency in bp.get("dependencies", [])
+          ):
+              raise SystemExit("BP manifest does not depend on the RP manifest")
+
+          for manifest, root in ((bp, Path("BP")), (rp, Path("RP"))):
+              for module in manifest["modules"]:
+                  if module.get("type") == "script":
+                      entry = root / module["entry"]
+                      if not entry.is_file():
+                          raise SystemExit(f"Script entry not found: {entry}")
+
+          print("BP and RP manifests are valid and linked.")
+          PY
+
+      - name: Check script syntax
+        run: node --check --input-type=module < BP/scripts/main.js
+
+      - name: Package add-on
+        run: |
+          mkdir -p dist
+          (cd BP && zip -qr ../dist/behavior.mcpack .)
+          (cd RP && zip -qr ../dist/resource.mcpack .)
+          (cd dist && zip -q oxide-bedrock-addon.mcaddon behavior.mcpack resource.mcpack)
+
+      - name: Upload add-on
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxide-bedrock-addon
+          path: dist/oxide-bedrock-addon.mcaddon
+          if-no-files-found: error
